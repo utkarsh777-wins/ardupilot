@@ -417,7 +417,7 @@ void CanardInterface::process(uint32_t duration_ms) {
 
 bool CanardInterface::add_interface(AP_HAL::CANIface *can_iface)
 {
-    if (num_ifaces > HAL_NUM_CAN_IFACES) {
+    if (num_ifaces >= HAL_NUM_CAN_IFACES) {
         return false;
     }
     if (can_iface == nullptr) {
@@ -426,13 +426,10 @@ bool CanardInterface::add_interface(AP_HAL::CANIface *can_iface)
     if (ifaces[num_ifaces] != nullptr) {
         return false;
     }
-    ifaces[num_ifaces] = can_iface;
-    if (ifaces[num_ifaces] == nullptr) {
-        return false;
-    }
     if (!can_iface->set_event_handle(&sem_handle)) {
         return false;
     }
+    ifaces[num_ifaces] = can_iface;
     num_ifaces++;
     return true;
 }
