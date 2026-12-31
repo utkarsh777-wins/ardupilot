@@ -107,6 +107,25 @@ TEST(CANFrame, ConstructorAndEquality)
     AP_HAL::CANFrame over_fd(0x123, fd_payload1, 65, true);
     EXPECT_EQ(over_fd.dlc, 0U);
 #endif
+
+    // operator== must clamp cmp_len to MaxDataLen even for malformed/oversized DLC
+    AP_HAL::CANFrame max_dlc_a;
+    AP_HAL::CANFrame max_dlc_b;
+    max_dlc_a.id = 0x321U;
+    max_dlc_b.id = 0x321U;
+    max_dlc_a.dlc = 15;
+    max_dlc_b.dlc = 15;
+    for (uint8_t i = 0; i < AP_HAL::CANFrame::MaxDataLen; i++) {
+        max_dlc_a.data[i] = i;
+        max_dlc_b.data[i] = i;
+    }
+    EXPECT_EQ(max_dlc_a, max_dlc_b);
+    max_dlc_b.data[AP_HAL::CANFrame::MaxDataLen - 1] ^= 0x55;
+    EXPECT_NE(max_dlc_a, max_dlc_b);
+    max_dlc_b.data[AP_HAL::CANFrame::MaxDataLen - 1] ^= 0x55;
+    max_dlc_a.dlc = 255;
+    max_dlc_b.dlc = 255;
+    EXPECT_EQ(max_dlc_a, max_dlc_b);
 }
 
 TEST(CANFrame, FlagsAndSignedId)
@@ -214,7 +233,12 @@ protected:
 
 TEST(CANIface, CallbackRegistrationAndForwarding)
 {
-    MockCANIface iface;
+    // static so HAL_Semaphore and CANIface members start zeroed (like real drivers)
+    static MockCANIface iface;
+    iface.cb_calls = 0;
+    iface.rx_queued = 0;
+    iface.last_iface_num = 0xFF;
+    iface.last_flags = 0;
     auto cb = FUNCTOR_BIND(&iface, &MockCANIface::on_frame, void, uint8_t, const AP_HAL::CANFrame &, AP_HAL::CANIface::CanIOFlags);
 
     uint8_t id1 = 0, id2 = 0, id3 = 0, id4 = 0;
@@ -237,8 +261,7 @@ TEST(CANIface, CallbackRegistrationAndForwarding)
     EXPECT_TRUE(iface.register_frame_callback(cb, id4));
     EXPECT_EQ(id4, id2);
 
-    // keep only one callback registered for forwarding tests
-    iface.unregister_frame_callback(id1);
+    // keep two callbacks registered to verify multi-callback forwarding behavior
     iface.unregister_frame_callback(id3);
 
     AP_HAL::CANFrame frame;
@@ -246,23 +269,31 @@ TEST(CANIface, CallbackRegistrationAndForwarding)
     uint64_t ts = 0;
     AP_HAL::CANIface::CanIOFlags flags = 0;
     EXPECT_EQ(iface.receive(frame, ts, flags), 1);
-    EXPECT_EQ(iface.cb_calls, 1U);
+    EXPECT_EQ(iface.cb_calls, 2U);
     EXPECT_EQ(iface.last_iface_num, 2U);
     EXPECT_TRUE((iface.last_flags & AP_HAL::CANIface::IsForwardedFrame) != 0);
 
     // already-forwarded frames must not be forwarded back
     flags = AP_HAL::CANIface::IsForwardedFrame;
     EXPECT_EQ(iface.receive(frame, ts, flags), 1);
-    EXPECT_EQ(iface.cb_calls, 1U);
+    EXPECT_EQ(iface.cb_calls, 2U);
 
-    // send() with IsForwardedFrame queues into RX instead of invoking callback
+    // send() with IsForwardedFrame queues into RX exactly once across multiple callbacks
     EXPECT_EQ(iface.send(frame, 1000, AP_HAL::CANIface::IsForwardedFrame), 1);
-    EXPECT_EQ(iface.cb_calls, 1U);
+    EXPECT_EQ(iface.cb_calls, 2U);
     EXPECT_EQ(iface.rx_queued, 1U);
 
-    // send() without IsForwardedFrame invokes callback
+    // send() without IsForwardedFrame invokes all registered callbacks
     EXPECT_EQ(iface.send(frame, 1000, 0), 1);
-    EXPECT_EQ(iface.cb_calls, 2U);
+    EXPECT_EQ(iface.cb_calls, 4U);
+
+    // with no callbacks registered, send() neither invokes callbacks nor queues RX
+    iface.unregister_frame_callback(id1);
+    iface.unregister_frame_callback(id4);
+    EXPECT_EQ(iface.send(frame, 1000, AP_HAL::CANIface::IsForwardedFrame), 1);
+    EXPECT_EQ(iface.send(frame, 1000, 0), 1);
+    EXPECT_EQ(iface.cb_calls, 4U);
+    EXPECT_EQ(iface.rx_queued, 1U);
 }
 
 AP_GTEST_MAIN()
