@@ -10,22 +10,24 @@
 
 | Check | Result | Notes |
 |---|---|---|
-| `./waf configure --board sitl` | **PASS** (2.0s) | `g++ 16.2.1`, Python `3.15.3`, `Unit tests: enabled`, `DC_DSDL compiler` detected |
-| `./waf --targets tests/test_dna_server` | **FAIL** | Blocked by missing Python module `em` (`empy==3.3.4`) at `Tools/AP_Periph/wscript:9` |
-| `./waf --targets tests/test_ap_common` | **FAIL** | Same blocker: Waf loads `Tools/AP_Periph/wscript` during build recursion before target filtering |
-| `modules/DroneCAN/pydronecan` import | **OK** | Local submodule `dronecan.dsdl` imports cleanly under `/usr/bin/python3` |
-| `modules/mavlink` (`pymavlink.generator.mavgen`) | **OK** | Local submodule imports cleanly under `/usr/bin/python3` |
+| `./waf configure --board sitl` (venv) | **PASS** (3.7s) | `~/venvs/ardupilot/bin/python3` (`3.15.3`), `g++ 16.2.1`, `Unit tests: enabled`, `DC_DSDL compiler` detected |
+| `./waf --targets tests/test_sorting,tests/test_canframe,tests/test_crc,tests/test_dna_server` | **PASS** (1m48s) | All 4 targets compiled, linked against `libap.a` + `libgtest.a`, and passed symbol checks (`1401/1401`) |
+| `./build/sitl/tests/test_sorting` | **PASS** | `6/6` tests passed (`119 ms`) |
+| `./build/sitl/tests/test_canframe --gtest_repeat=3` | **PASS** | `5/5` tests passed across 3 repeats (`0–1 ms` each) |
+| `./build/sitl/tests/test_crc` | **PASS** | `6/6` tests passed (`0 ms`) |
+| `./build/sitl/tests/test_dna_server` | **PASS** | `2/2` tests passed (`0 ms`) |
 
-### Exact Missing Dependencies (not installed per policy)
+### Virtual Environment & Dependency Notes
 
-1. **Required to unblock `./waf --targets tests/<name>`**:
-   - `empy==3.3.4` (`python3 -m pip install empy==3.3.4`) — imported unconditionally by `Tools/AP_Periph/wscript:9` and required by `modules/DroneCAN/dronecan_dsdlc/dronecan_dsdlc.py:12` to generate `dronecan_msgs.h`. (`pexpect`, checked at `Tools/AP_Periph/wscript:15`, is already installed.)
-2. **Optional (CI formatting/linting & full SITL/autotest)**:
+1. **System Python blocker (resolved via isolated venv)**:
+   - System `/usr/bin/python3` lacked `empy==3.3.4` (`ModuleNotFoundError: No module named 'em'` at `Tools/AP_Periph/wscript:9` and `modules/DroneCAN/dronecan_dsdlc/dronecan_dsdlc.py:12`).
+   - Created an isolated virtual environment outside the repo at `~/venvs/ardupilot` (leaving system Python untouched) and installed only the packages required by Waf: `setuptools`, `empy==3.3.4`, and `pexpect` (explicitly requested by `Tools/AP_Periph/wscript:15` inside the isolated venv).
+2. **Optional (CI formatting/linting & full SITL/autotest, not installed)**:
    - `astyle` (C++ style check per `Tools/CodeStyle/astylerc`)
    - `flake8` (Python linting for `AP_FLAKE8_CLEAN` files)
    - `future`, `lxml` (silences `pymavlink` XML-validation warning), `pyserial`, `intelhex`, `dronecan`, `pymavlink` (for SITL autotest scripts / hardware builds)
 
-> **Verification Policy Note**: Because `./waf --targets tests/<name>` cannot run without `empy==3.3.4`, **none** of the commits on this branch are marked Waf-verified. All implemented C++ commits were compiled and executed standalone with the exact Waf SITL `CXXFLAGS` (`-std=gnu++11 -O3 -Wall -Wextra -Werror=...` + `-include build/sitl/ap_config.h` + `-ftrivial-auto-var-init=pattern`) against `modules/gtest` (and `test_canframe.cpp` additionally under `HAL_BOARD_LINUX` with `HAL_CANFD_SUPPORTED=0`), and must still be re-verified with `./waf --targets tests/<name>` once `empy==3.3.4` is installed.
+> **Verification Policy Note**: All 3 implemented C++ test suites (`tests/test_sorting`, `tests/test_canframe`, `tests/test_crc`) and baseline `tests/test_dna_server` are now **Waf-verified** (built with `./waf --targets ...` using `~/venvs/ardupilot` and executed cleanly). `test_canframe.cpp` was also verified standalone under `HAL_BOARD_LINUX` with `HAL_CANFD_SUPPORTED=0`. Unimplemented patch drafts in Ranks 1–4 and 7–10 remain static-analysis drafts.
 
 ---
 
@@ -221,7 +223,7 @@
   1. `CANFrame::operator==` executed `memcmp(data, rhs.data, dlc) == 0`, passing the raw DLC code (0..15) instead of `dlcToDataLength(dlc)` (0..64) and omitting `canfd == rhs.canfd`. For CAN-FD frames (`dlc` 9..15), payload bytes from index `dlc` to `data_len - 1` (e.g., bytes 15..63 for DLC 15) were never compared; on non-CANFD builds (`MaxDataLen == 8`), `dlc > 8` caused an out-of-bounds read.
   2. Relatedly, in `AP_Canard_iface.cpp:358-359`, `rx_frame.data_len = AP_HAL::CANFrame::dlcToDataLength(rxmsg.dlc); memcpy(rx_frame.data, rxmsg.data, rx_frame.data_len);` lacks a `rx_frame.data_len > sizeof(rx_frame.data)` guard on non-CANFD builds.
 - **Missing GoogleTest Coverage**: `libraries/AP_HAL/tests/` previously had zero tests for `CANFrame` or `CANIface`.
-- **Status**: **Implemented on `audit/dronecan-gtest`** (`AP_HAL: fix CANFrame equality for CAN-FD and add CANFrame unit tests`, commits `58d124a969` and `62d4e4f57f`; standalone `g++` verified with exact Waf SITL & Linux non-CANFD flags, Waf unverified due to missing `empy`).
+- **Status**: **Implemented & Waf-verified on `audit/dronecan-gtest`** (`AP_HAL: fix CANFrame equality for CAN-FD and add CANFrame unit tests`, commits `58d124a969` and `62d4e4f57f`; `./waf --targets tests/test_canframe` + `./build/sitl/tests/test_canframe --gtest_repeat=3`: 5/5 passed × 3; standalone Linux non-CANFD `HAL_CANFD_SUPPORTED=0`: 5/5 passed).
 
 ---
 
@@ -233,7 +235,7 @@
   1. `common_list_uint16(..., uint16_t n2)` looped with `for (uint8_t i=0; i<n2; i++)`. Because `uint8_t` wraps from 255 to 0, any `n2 >= 256` causes an **infinite loop** (watchdog reset on flight controllers).
   2. `insertion_sort_uint16(uint16_t *data, uint16_t n)` declared `int16_t j = i - 1;` for `uint16_t i`, which wraps negative at `i == 32769`, writing `data[-32767]` out of bounds.
 - **Missing GoogleTest Coverage**: `libraries/AP_Common/tests/test_sorting.cpp` did not test `common_list_uint16()` at all, nor `n = 0` / `n = 1` / `n >= 256` boundary inputs.
-- **Status**: **Implemented on `audit/dronecan-gtest`** (`AP_Common: fix common_list_uint16 overflow and expand sorting tests`, commits `ceb8f1b4ef` and `a258a41fa7`; standalone `g++` verified with exact Waf flags, Waf unverified due to missing `empy`).
+- **Status**: **Implemented & Waf-verified on `audit/dronecan-gtest`** (`AP_Common: fix common_list_uint16 overflow and expand sorting tests`, commits `ceb8f1b4ef` and `a258a41fa7`; `./waf --targets tests/test_sorting` + `./build/sitl/tests/test_sorting`: 6/6 passed).
 
 ---
 
@@ -338,7 +340,7 @@
   2. `AP_DroneCAN_Serial::Port::init_buffers()` (lines 207–225) updates `last_size_rx` and `last_size_tx` even when `NEW_NOTHROW ByteBuffer(...)` returns `nullptr`, so subsequent retries hit the early-exit equality check at line 209 and falsely return `true` with null buffers.
   3. `AP_DroneCAN_Serial::update()` (line 111) calls `targetted->broadcast(pkt)` without null-checking `targetted`.
   4. `libraries/AP_Math/tests/test_crc8.cpp` (14 lines) only tested one 2-byte call to `crc8_generic()`, leaving `crc_crc8()` and `hash_fnv_1a()` (the exact integrity/hash functions used by `AP_DroneCAN_DNA_Server::Database`), plus `crc_crc32`/`crc32_small`/`crc16_ccitt`/`crc_crc24`, completely untested by GoogleTest.
-- **Status**: `AP_Math` CRC & FNV-1a unit test suite **implemented on `audit/dronecan-gtest`** (`AP_Math: add unit tests for CRC and FNV-1a helpers`, commit `2b8b388bb8`; standalone `g++` verified, Waf unverified due to missing `empy`). `AP_DroneCAN_serial.cpp` fixes left as a clean follow-up starter PR.
+- **Status**: `AP_Math` CRC & FNV-1a unit test suite **implemented & Waf-verified on `audit/dronecan-gtest`** (`AP_Math: add unit tests for CRC and FNV-1a helpers`, commit `2b8b388bb8`; `./waf --targets tests/test_crc` + `./build/sitl/tests/test_crc`: 6/6 passed). `AP_DroneCAN_serial.cpp` fixes left as a clean follow-up starter PR.
 
 ---
 
@@ -356,12 +358,14 @@
 
 ## 4. Commits Implemented on `audit/dronecan-gtest`
 
-1. **`ceb8f1b4ef` + `a258a41fa7` (`AP_Common`)**
+1. **`ceb8f1b4ef` + `a258a41fa7` (`AP_Common`) — Waf-verified**
    - Fixes `uint8_t` loop overflow in `common_list_uint16()` (`n2 >= 256` infinite loop) and `int16_t` overflow in `insertion_sort_uint16()` (`n > 32768`), and adds regression (`n2 = 300`, `n = 32770`) & edge-case tests in `libraries/AP_Common/tests/test_sorting.cpp`.
-   - *Standalone `g++` gtest (exact Waf SITL `CXXFLAGS` + `-ftrivial-auto-var-init=pattern`)*: 6/6 passed. *Waf*: **not verified** (missing `empy==3.3.4`).
-2. **`58d124a969` + `62d4e4f57f` (`AP_HAL`)**
+   - *Verification*: `./waf --targets tests/test_sorting` built cleanly; `./build/sitl/tests/test_sorting` passed `6/6` (`119 ms`).
+2. **`58d124a969` + `62d4e4f57f` (`AP_HAL`) — Waf-verified**
    - Fixes `CANFrame::operator==` to short-circuit on `id`/`dlc`/`canfd` and compare `MIN(dlcToDataLength(dlc), MaxDataLen)` bytes, and adds `libraries/AP_HAL/tests/test_canframe.cpp` (with `static MockCANIface` to avoid uninitialized stack `HALSITL::Semaphore` UB, oversized-DLC clamping tests, and multi-callback forwarding tests).
-   - *Standalone `g++` gtest (exact Waf SITL `HAL_CANFD_SUPPORTED=8` + Linux `HAL_CANFD_SUPPORTED=0` + `--gtest_repeat=3`)*: 5/5 passed. *Waf*: **not verified** (missing `empy==3.3.4`).
-3. **`2b8b388bb8` (`AP_Math`)**
+   - *Verification*: `./waf --targets tests/test_canframe` built cleanly; `./build/sitl/tests/test_canframe --gtest_repeat=3` passed `5/5` × 3 (`0–1 ms`); standalone Linux non-CANFD (`HAL_CANFD_SUPPORTED=0`) passed `5/5`.
+3. **`2b8b388bb8` (`AP_Math`) — Waf-verified**
    - Adds `libraries/AP_Math/tests/test_crc.cpp` covering `crc_crc8`, `hash_fnv_1a` (DroneCAN DNA server primitives), CRC-8 variants, CRC-16 variants, Fletcher-16, CRC-24Q, CRC-32/`crc32_small`, checksums, and `parity()`.
-   - *Standalone `g++` gtest (exact Waf SITL `CXXFLAGS` + `-ftrivial-auto-var-init=pattern`)*: 6/6 passed. *Waf*: **not verified** (missing `empy==3.3.4`).
+   - *Verification*: `./waf --targets tests/test_crc` built cleanly; `./build/sitl/tests/test_crc` passed `6/6` (`0 ms`).
+4. **Baseline `AP_DroneCAN` test (`tests/test_dna_server`) — Waf-verified**
+   - `./waf --targets tests/test_dna_server` built cleanly; `./build/sitl/tests/test_dna_server` passed `2/2` (`0 ms`).
