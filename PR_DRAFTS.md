@@ -4,7 +4,8 @@
 - **Fork remote**: `origin` (`https://github.com/utkarsh777-wins/ardupilot.git`)
 - **Verification environment**: `~/venvs/ardupilot/bin/python3` (`3.15.3`, `empy==3.3.4`, `setuptools`, `pexpect`), `g++ 16.2.1`, `./waf configure --board sitl`
 - **Branch convention gate**: Every branch below passed `Tools/scripts/check_branch_conventions.py --base origin/master` with **0 errors**.
-- **Not yet run locally**: `astyle`, `flake8`, ARM `arm-none-eabi-g++` ChibiOS hardware builds (toolchain not installed), and full SITL Python autotests. Before opening any PR against `ArduPilot/ardupilot`, run GitHub Actions CI on your fork and verify formatting/hardware builds.
+- **Not yet run locally**: `astyle`, `flake8`, ARM `arm-none-eabi-g++` ChibiOS hardware builds (toolchain not installed), Clang/ASan/UBSan builds, and full SITL Python autotests. Before opening any PR against `ArduPilot/ardupilot`, run GitHub Actions CI on your fork and verify formatting/hardware builds.
+- **Pre-submission checklist (`AGENTS.md` compliance)**: `- [ ] Checked by a human programmer` is intentionally left unchecked in every draft below. Before pasting any draft into GitHub, review the branch diff and test results yourself, run fork CI, and then tick `[x] Checked by a human programmer`.
 
 ---
 
@@ -40,7 +41,7 @@ Fix the inverted boolean guard in `AP_DroneCAN::gnss_send_yaw()` so duplicate `a
 
 ### Classification & Testing (check all that apply and add your own)
 
-- [x] Checked by a human programmer
+- [ ] Checked by a human programmer
 - [ ] Non-functional change
 - [ ] No-binary change
 - [ ] Infrastructure change (e.g. unit tests, helper scripts)
@@ -73,9 +74,14 @@ This contribution was AI-assisted (root-cause verification, patch drafting, and 
 
 ### Verification Summary & Caveats
 
-- **Test output**: `./build/sitl/tests/test_gnss_yaw --gtest_repeat=3` -> `3/3 PASSED` x 3 (`NoBroadcastWithoutGpsYaw`, `BroadcastsOncePerUniqueTimestampAndDoesNotFlood`, `StopsBroadcastingWhenYawDisabledOrLost`).
-- **Non-SITL macro checks**: `g++ -fsyntax-only` under `HAL_BOARD_LINUX` with `HAL_CANFD_SUPPORTED=0`, `AP_DRONECAN_SEND_GPS=0`, and `HAL_ENABLE_DRONECAN_DRIVERS=0` -> all `RC=0`, 0 warnings.
-- **Caveats**: Adds `friend class AP_DroneCAN_Test;` to `AP_DroneCAN.h` (matching existing `AP_GPS_Test` / `AP_Filesystem_Test` pattern). If `gps_yaw_time_ms == 0` on the very first reading, it is skipped just like `gnss_send_fix()` skips `last_gps_lib_fix_ms == 0`.
+- **Test output**: `./build/sitl/tests/test_gnss_yaw --gtest_repeat=3` -> `3/3 PASSED` x 3 (`NoBroadcastWithoutGpsYaw`, `BroadcastsOncePerUniqueTimestampAndDoesNotFlood`, `StopsBroadcastingWhenYawDisabledOrLost`). Verified against unpatched `master` (`AP_DroneCAN.cpp`): `BroadcastsOncePerUniqueTimestampAndDoesNotFlood` fails deterministically (`mock_can.sent_frames.size()` = `11` instead of `1`).
+- **Non-SITL macro checks**: `g++ -fsyntax-only` under `HAL_BOARD_LINUX` with `HAL_CANFD_SUPPORTED=0`, `AP_DRONECAN_SEND_GPS=0`, `HAL_ENABLE_DRONECAN_DRIVERS=0`, `CANARD_ENABLE_TAO_OPTION=0`, and STM32F4-like 1MB non-CANFD (`HAL_PROGRAM_SIZE_LIMIT_KB=1024`, `HAL_CANFD_SUPPORTED=0`) -> all `RC=0`, 0 warnings.
+- **Caveats**:
+  - Adds `friend class AP_DroneCAN_Test;` to `AP_DroneCAN.h` (matching existing `AP_GPS_Test` / `AP_Filesystem_Test` pattern).
+  - If `gps_yaw_time_ms == 0` on the very first reading, it is skipped just like `gnss_send_fix()` skips `last_gps_lib_fix_ms == 0`.
+  - `test_gnss_yaw.cpp:105` uses `static uint32_t canard_mem_pool[1024];` (4-byte guaranteed alignment; `libcanard`'s `initPoolAllocator()` casts to `CanardPoolAllocatorBlock*` which has pointer alignment on 64-bit hosts — consider `alignas(void*)` if UBSan/Clang flags it).
+  - `test_gnss_yaw.cpp` guards with `#if AP_DRONECAN_SEND_GPS` (matching upstream `AP_DroneCAN.cpp:1069`), not `AP_GPS_ENABLED`; `-DAP_GPS_ENABLED=0` fails in both upstream `AP_DroneCAN.cpp:1072` and `test_gnss_yaw.cpp:52`.
+  - `test_gnss_yaw.cpp` places `{` on a new line after `namespace` / `class` rather than same-line per `Tools/CodeStyle/astylerc` (`style=linux`); not enforced by `run_astyle.py` for `AP_DroneCAN`, but easy to tidy if reviewers ask.
 
 ---
 
@@ -96,7 +102,7 @@ Zero-initialize the stack-allocated `AP_ADSB::adsb_vehicle_t` in `AP_DroneCAN::h
 
 ### Classification & Testing (check all that apply and add your own)
 
-- [x] Checked by a human programmer
+- [ ] Checked by a human programmer
 - [ ] Non-functional change
 - [ ] No-binary change
 - [ ] Infrastructure change (e.g. unit tests, helper scripts)
@@ -121,9 +127,12 @@ This contribution was AI-assisted (root-cause verification, patch drafting, and 
 
 ### Verification Summary & Caveats
 
-- **Test output**: `./build/sitl/tests/test_adsb_traffic --gtest_repeat=3` -> `3/3 PASSED` x 3 (`ZeroInitializesFlagsAndHandlesAltUnknown`, `MapsPressureAndWgs84AltitudeTypesAndFlags`, `RejectsReportWithoutValidPositionOrAltitude`).
-- **Non-SITL macro checks**: `g++ -fsyntax-only` under `HAL_BOARD_LINUX` with `HAL_CANFD_SUPPORTED=0`, `HAL_ADSB_ENABLED=0`, `HAL_LOGGING_ENABLED=0`, and `HAL_ENABLE_DRONECAN_DRIVERS=0` -> all `RC=0`, 0 warnings.
-- **Caveats**: Adds `friend class AP_DroneCAN_Test;` to `AP_DroneCAN.h`. When `msg.alt_type == ALT_TYPE_ALT_UNKNOWN`, `pkt.altitude` is now left at `0` instead of `msg.alt_m * 1000` (since altitude is invalid and `msg.alt_m` may be unspecified/NaN). Note: if opened concurrently with `fix/dronecan-gnss-yaw`, both add `friend class AP_DroneCAN_Test;` to `AP_DroneCAN.h` on the same line (trivial rebase once the first merges).
+- **Test output**: `./build/sitl/tests/test_adsb_traffic --gtest_repeat=3` -> `3/3 PASSED` x 3 (`ZeroInitializesFlagsAndHandlesAltUnknown`, `MapsPressureAndWgs84AltitudeTypesAndFlags`, `RejectsReportWithoutValidPositionOrAltitude`). Verified against unpatched `master` (`AP_DroneCAN.cpp`): **3/3 tests FAIL** (`out.info.flags == 65535`, `altitude_type == 0x5E`, `altitude == 1234500`, and `RejectsReportWithoutValidPositionOrAltitude` spuriously accepted).
+- **Non-SITL macro checks**: `g++ -fsyntax-only` under `HAL_BOARD_LINUX` with `HAL_CANFD_SUPPORTED=0`, `HAL_ADSB_ENABLED=0`, `HAL_LOGGING_ENABLED=0`, `HAL_ENABLE_DRONECAN_DRIVERS=0`, and STM32F4-like 1MB non-CANFD (`HAL_PROGRAM_SIZE_LIMIT_KB=1024`, `HAL_CANFD_SUPPORTED=0`) -> all `RC=0`, 0 warnings.
+- **Caveats**:
+  - Adds `friend class AP_DroneCAN_Test;` to `AP_DroneCAN.h`. When `msg.alt_type == ALT_TYPE_ALT_UNKNOWN`, `pkt.altitude` is now left at `0` instead of `msg.alt_m * 1000` (since altitude is invalid and `msg.alt_m` may be unspecified/NaN).
+  - If opened concurrently with `fix/dronecan-gnss-yaw`, both add `friend class AP_DroneCAN_Test;` to `AP_DroneCAN.h` on the same line (trivial rebase once the first merges).
+  - `test_adsb_traffic.cpp` places `{` on a new line after `namespace` / `class` rather than same-line per `Tools/CodeStyle/astylerc` (`style=linux`).
 
 ---
 
@@ -144,7 +153,7 @@ Fix a `uint8_t` loop-counter infinite loop in `common_list_uint16()` for `n2 >= 
 
 ### Classification & Testing (check all that apply and add your own)
 
-- [x] Checked by a human programmer
+- [ ] Checked by a human programmer
 - [ ] Non-functional change
 - [ ] No-binary change
 - [ ] Infrastructure change (e.g. unit tests, helper scripts)
@@ -170,7 +179,8 @@ This contribution was AI-assisted (static analysis, patch drafting, and GoogleTe
 ### Verification Summary & Caveats
 
 - **Test output**: `./build/sitl/tests/test_sorting --gtest_repeat=3` -> `6/6 PASSED` x 3 (`sort`, `unique`, `bisect`, `remove`, `common`, `edge_cases`; 53 ms per iteration).
-- **Caveats**: Commit `9647c2644b` mixes the `sorting.cpp` fix with initial `test_sorting.cpp` additions and commit `b07884fc5e` adds the `n > 32768` test. Optionally squash or split into `[fix commit, test commit]` before opening upstream PR if maintainers prefer strict fix/test separation.
+- **Caveats**:
+  - **Dangling SHA in commit message (fix before PR)**: Commit `b07884fc5e` (cherry-picked verbatim from `audit/dronecan-gtest`) references `"Commit ceb8f1b4ef widened the inner index j..."` in its body, which is the old SHA on `audit/dronecan-gtest` rather than `9647c2644b` on this branch (and will not exist in `ArduPilot/ardupilot`). Squash or reword `b07884fc5e` (or split cleanly into `[fix commit, test commit]`) before opening an upstream PR.
 
 ---
 
@@ -190,7 +200,7 @@ Add `libraries/AP_Math/tests/test_crc.cpp` providing GoogleTest coverage for `AP
 
 ### Classification & Testing (check all that apply and add your own)
 
-- [x] Checked by a human programmer
+- [ ] Checked by a human programmer
 - [x] Non-functional change
 - [x] No-binary change
 - [x] Infrastructure change (e.g. unit tests, helper scripts)
@@ -240,7 +250,7 @@ Fix an off-by-one bounds check and failure-path slot leak in `CanardInterface::a
 
 ### Classification & Testing (check all that apply and add your own)
 
-- [x] Checked by a human programmer
+- [ ] Checked by a human programmer
 - [ ] Non-functional change
 - [ ] No-binary change
 - [ ] Infrastructure change (e.g. unit tests, helper scripts)
@@ -266,9 +276,11 @@ This contribution was AI-assisted (root-cause verification, patch drafting, and 
 
 ### Verification Summary & Caveats
 
-- **Test output**: `./build/sitl/tests/test_canard_iface --gtest_repeat=3` -> `3/3 PASSED` x 3 (`AddInterfaceNullRejected`, `AddInterfaceEventHandleFailureDoesNotPoisonSlot`, `AddInterfaceEnforcesMaxIfacesLimit`; 0 ms).
-- **Non-SITL macro checks**: `g++ -fsyntax-only` under `HAL_BOARD_LINUX` with `HAL_CANFD_SUPPORTED=0`, `HAL_LOGGING_ENABLED=0`, and `HAL_ENABLE_DRONECAN_DRIVERS=0` -> all `RC=0`, 0 warnings.
-- **Caveats**: Stock `AP_CANManager::init()` loops `i < HAL_NUM_CAN_IFACES`, so the off-by-one OOB is only hit via direct/repeated calls to the public API, whereas the `set_event_handle()` slot-poisoning bug is directly reachable during multi-interface initialization.
+- **Test output**: `./build/sitl/tests/test_canard_iface --gtest_repeat=3` -> `3/3 PASSED` x 3 (`AddInterfaceNullRejected`, `AddInterfaceEventHandleFailureDoesNotPoisonSlot`, `AddInterfaceEnforcesMaxIfacesLimit`; 0 ms). Verified against unpatched `master` (`AP_Canard_iface.cpp`): `AddInterfaceEventHandleFailureDoesNotPoisonSlot` fails deterministically (4 assertion failures).
+- **Non-SITL macro checks**: `g++ -fsyntax-only` under `HAL_BOARD_LINUX` with `HAL_CANFD_SUPPORTED=0`, `HAL_LOGGING_ENABLED=0`, `HAL_ENABLE_DRONECAN_DRIVERS=0`, and STM32F4-like 1MB non-CANFD (`HAL_PROGRAM_SIZE_LIMIT_KB=1024`, `HAL_CANFD_SUPPORTED=0`) -> all `RC=0`, 0 warnings.
+- **Caveats**:
+  - Stock `AP_CANManager::init()` loops `i < HAL_NUM_CAN_IFACES`, so the off-by-one OOB is only hit via direct/repeated calls to the public API, whereas the `set_event_handle()` slot-poisoning bug is directly reachable during multi-interface initialization.
+  - Without ASan/UBSan, `AddInterfaceEnforcesMaxIfacesLimit` passes even on unpatched `master` because `uint8_t num_ifaces` sits immediately after `ifaces[HAL_NUM_CAN_IFACES]` in `AP_Canard_iface.h:73-78` and is non-zero (`2`), so the OOB read `if (ifaces[num_ifaces] != nullptr)` accidentally returns `false` before the OOB write. Under ASan/UBSan it is a direct OOB read UB.
 
 ---
 
@@ -289,7 +301,7 @@ Fix `AP_HAL::CANFrame::operator==` so it compares the decoded CAN-FD payload len
 
 ### Classification & Testing (check all that apply and add your own)
 
-- [x] Checked by a human programmer
+- [ ] Checked by a human programmer
 - [ ] Non-functional change
 - [ ] No-binary change
 - [ ] Infrastructure change (e.g. unit tests, helper scripts)
@@ -308,7 +320,7 @@ Built and ran `tests/test_canframe` via Waf SITL (`./waf --targets tests/test_ca
 2. On non-CANFD builds (`MaxDataLen == 8`), a malformed `dlc > 8` caused `memcmp` to read past `data[8]`.
 3. A classic frame and a CAN-FD frame with identical `id`, `dlc <= 8`, and payload compared equal despite differing `canfd` flags.
 
-`operator==` now short-circuits on `id`, `dlc`, and `canfd` (when `HAL_CANFD_SUPPORTED`), and compares `MIN(dlcToDataLength(dlc), MaxDataLen)` payload bytes.
+`operator==` now short-circuits on `id`, `dlc`, and `canfd` (unconditionally, as `canfd` is an unconditional `CANFrame` member), and compares `data_len < MaxDataLen ? data_len : MaxDataLen` bytes where `data_len = dlcToDataLength(dlc)`.
 
 ### AI Assistance Disclosure
 
@@ -318,10 +330,11 @@ This contribution was AI-assisted (root-cause verification, patch drafting, and 
 ### Verification Summary & Caveats
 
 - **Test output**: `./build/sitl/tests/test_canframe --gtest_repeat=3` -> `5/5 PASSED` x 3 (`DlcConversion`, `ConstructorAndEquality`, `FlagsAndSignedId`, `PriorityArbitration`, `CallbackRegistrationAndForwarding`; 0 ms).
-- **Non-SITL macro checks**: `g++ -fsyntax-only` on `test_canframe.cpp` under `HAL_BOARD_LINUX` with `HAL_CANFD_SUPPORTED=0` -> `RC=0`, 0 warnings.
+- **Non-SITL macro checks**: `g++ -fsyntax-only` on `test_canframe.cpp` under `HAL_BOARD_LINUX` with `HAL_CANFD_SUPPORTED=0` and STM32F4-like 1MB non-CANFD (`HAL_PROGRAM_SIZE_LIMIT_KB=1024`, `HAL_CANFD_SUPPORTED=0`) -> `RC=0`, 0 warnings.
 - **Caveats**:
   - **Recommended pre-PR cleanup**: Squash `3679fc1be1` + `7198261b53` (or split cleanly into 1 `CANIface.h` fix commit + 1 `test_canframe.cpp` commit) before opening an upstream PR, because `7198261b53` fixed a stack `Semaphore` UB introduced in `3679fc1be1`'s test file.
   - Modifying `libraries/AP_HAL/CANIface.h` touches a widely included HAL header, triggering broad recompilation and stricter maintainer review.
+  - `test_canframe.cpp:205` places `{` on a new line after `class MockCANIface` rather than same-line per `Tools/CodeStyle/astylerc` (`style=linux`).
 
 ---
 
@@ -342,7 +355,7 @@ Fix an out-of-bounds string read on `fault_node_name` and prevent `NodeStatus` h
 
 ### Classification & Testing (check all that apply and add your own)
 
-- [x] Checked by a human programmer
+- [ ] Checked by a human programmer
 - [ ] Non-functional change
 - [ ] No-binary change
 - [ ] Infrastructure change (e.g. unit tests, helper scripts)
@@ -366,9 +379,11 @@ This contribution was AI-assisted (root-cause verification, patch drafting, and 
 
 ### Verification Summary & Caveats
 
-- **Test output**: `./build/sitl/tests/test_dna_server --gtest_repeat=3` -> `4/4 PASSED` x 3 (`SharedPrefix`, `SharedPrefixOverlappingFollowup`, `DuplicateNodeNameTerminationAndPersistence`, `UnhealthyNodeRecoversToHealthy`; 0 ms).
-- **Non-SITL macro checks**: `g++ -fsyntax-only` under `HAL_BOARD_LINUX` with `HAL_CANFD_SUPPORTED=0`, `HAL_LOGGING_ENABLED=0`, and `HAL_ENABLE_DRONECAN_DRIVERS=0` -> all `RC=0`, 0 warnings.
-- **Caveats**: Alters prearm failure persistence (`DUPLICATE_NODES` now stays latched until reboot rather than clearing on the next healthy heartbeat). Confirm with DroneCAN maintainers that latching `DUPLICATE_NODES` is the intended safety behavior (matches the original design before `48f1e18161`).
+- **Test output**: `./build/sitl/tests/test_dna_server --gtest_repeat=3` -> `4/4 PASSED` x 3 (`SharedPrefix`, `SharedPrefixOverlappingFollowup`, `DuplicateNodeNameTerminationAndPersistence`, `UnhealthyNodeRecoversToHealthy`; 0 ms). Verified against unpatched `master` (`AP_DroneCAN_DNA_Server.cpp`): `DuplicateNodeNameTerminationAndPersistence` fails deterministically (7 assertion failures).
+- **Non-SITL macro checks**: `g++ -fsyntax-only` under `HAL_BOARD_LINUX` with `HAL_CANFD_SUPPORTED=0`, `HAL_LOGGING_ENABLED=0`, `HAL_ENABLE_DRONECAN_DRIVERS=0`, and STM32F4-like 1MB non-CANFD (`HAL_PROGRAM_SIZE_LIMIT_KB=1024`, `HAL_CANFD_SUPPORTED=0`) -> all `RC=0`, 0 warnings.
+- **Caveats**:
+  - Alters prearm failure persistence (`DUPLICATE_NODES` now stays latched until reboot rather than clearing on the next healthy heartbeat). Confirm with DroneCAN maintainers that latching `DUPLICATE_NODES` is the intended safety behavior (matches the original design before `48f1e18161`).
+  - `test_dna_server.cpp` places `{` on a new line after `namespace` / `class` rather than same-line per `Tools/CodeStyle/astylerc` (`style=linux`) (matching existing file style).
 
 ---
 
@@ -389,7 +404,7 @@ Fix four frame-handling bugs in `SLCAN::CANIface` (non-CANFD stack buffer overfl
 
 ### Classification & Testing (check all that apply and add your own)
 
-- [x] Checked by a human programmer
+- [ ] Checked by a human programmer
 - [ ] Non-functional change
 - [ ] No-binary change
 - [ ] Infrastructure change (e.g. unit tests, helper scripts)
@@ -416,11 +431,11 @@ This contribution was AI-assisted (root-cause verification, patch drafting, and 
 ### Verification Summary & Caveats (Important — Read Before Opening PR)
 
 - **Re-verification of `AP_CAN_SLCAN_ENABLED` gating**:
-  - Confirmed via `build/sitl/compile_commands.json`, `ls build/sitl/libraries/AP_CANManager/AP_SLCANIface.cpp*.o`, and `nm -C build/sitl/tests/test_slcan` that on default SITL (`./waf configure --board sitl`), `AP_SLCANIface.cpp` is compiled into `test_slcan` as `AP_SLCANIface.cpp.1.o` (32.6 KB) with `-DAP_CAN_SLCAN_ENABLED=1`, and all 4 tests actively execute the real `SLCAN::CANIface` handlers (`4/4 PASSED` x 3). Nothing is gated out on default SITL.
-  - **What IS gated out on default SITL**: Because `AP_HAL_Boards.h:347` hard-defines `HAL_CANFD_SUPPORTED 8` whenever `CONFIG_HAL_BOARD == HAL_BOARD_SITL`, `TEST(SLCAN, CANFDExtendedFrameHandling)` executes the `#if HAL_CANFD_SUPPORTED` branch in Waf SITL, **not** the `#else` (`!HAL_CANFD_SUPPORTED`) rejection branch. The `!HAL_CANFD_SUPPORTED` path was syntax-verified under `CONFIG_HAL_BOARD=HAL_BOARD_LINUX` with `-DHAL_CANFD_SUPPORTED=0 -DCANARD_ENABLE_CANFD=0 -DAP_CAN_SLCAN_ENABLED=1` (`RC=0`, confirmed via `-dM -E` that `HAL_CANFD_SUPPORTED == 0` and `AP_CAN_SLCAN_ENABLED == 1`), but not executed at runtime under a non-CANFD binary.
+  - Confirmed via `build/sitl/compile_commands.json` and `build/sitl/libraries/AP_CANManager/AP_SLCANIface.cpp.1.o` (32.6 KB vs empty 960-byte `AP_SLCANIface.cpp.0.o` in `libap.a`) that on default SITL (`./waf configure --board sitl`), `AP_SLCANIface.cpp` is compiled into `test_slcan` with `-DAP_CAN_SLCAN_ENABLED=1`, and all 4 tests actively execute the real `SLCAN::CANIface` handlers (`4/4 PASSED` x 3). Verified against unpatched `master` (`AP_SLCANIface.cpp`): `StandardRTRFrameParsing` fails deterministically (8 assertion failures). Nothing is gated out on default SITL.
+  - **What IS gated out on default SITL**: Because `AP_HAL_Boards.h:347` hard-defines `HAL_CANFD_SUPPORTED 8` whenever `CONFIG_HAL_BOARD == HAL_BOARD_SITL`, `TEST(SLCAN, CANFDExtendedFrameHandling)` executes the `#if HAL_CANFD_SUPPORTED` branch in Waf SITL, **not** the `#else` (`!HAL_CANFD_SUPPORTED`) rejection branch. The `!HAL_CANFD_SUPPORTED` path was syntax-verified under `CONFIG_HAL_BOARD=HAL_BOARD_LINUX` with `-DHAL_CANFD_SUPPORTED=0 -DCANARD_ENABLE_CANFD=0 -DAP_CAN_SLCAN_ENABLED=1` (as well as `AP_CAN_SLCAN_ENABLED=0`, `AP_SERIALMANAGER_REGISTER_ENABLED=0`, and STM32F4-like `HAL_PROGRAM_SIZE_LIMIT_KB=1024`, all `RC=0`), but not executed at runtime under a non-CANFD binary.
 - **Build-system caveat in `libraries/AP_CANManager/tests/wscript`**:
   - `wscript` currently checks `if not bld.env.OPTIONS.get('enable_SLCAN', False):` to decide whether to append `../AP_SLCANIface.cpp` and `AP_CAN_SLCAN_ENABLED=1`.
   - Two edge cases to fix or discuss before opening upstream PR:
-    1. Passing lowercase `--enable-slcan` sets `bld.env.OPTIONS['enable_slcan']`, not `enable_SLCAN`, which would compile `AP_SLCANIface.cpp` both into `libap.a` and into `test_slcan` (duplicate symbols).
+    1. Confirmed in `Tools/ardupilotwaf/boards.py:24-36` (`build_option_value()`): passing lowercase `--enable-slcan` sets `bld.env.OPTIONS['enable_slcan']`, causing `boards.py` to emit `-DAP_CAN_SLCAN_ENABLED=1` into `libap.a`, while `wscript` checks only `enable_SLCAN` and therefore compiles `AP_SLCANIface.cpp` a second time into `test_slcan` (duplicate-symbol link error).
     2. Configuring on a board where `AP_CAN_SLCAN_ENABLED` defaults to `1` (or via `--define AP_CAN_SLCAN_ENABLED=1`) would likewise hit duplicate symbols if `wscript` appends `../AP_SLCANIface.cpp`.
-  - Also verify `flake8` passes on `libraries/AP_CANManager/tests/wscript` (marked `# AP_FLAKE8_CLEAN`).
+  - Manual style audit found 0 tab/CRLF/trailing-space/line-length issues in `libraries/AP_CANManager/tests/wscript` (marked `# AP_FLAKE8_CLEAN`) and `test_slcan.cpp`; still run `flake8` in fork CI before opening the PR.
