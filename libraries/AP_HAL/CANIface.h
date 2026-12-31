@@ -65,9 +65,12 @@ struct AP_HAL::CANFrame {
     }
     bool operator==(const CANFrame& rhs) const
     {
+        if (id != rhs.id || dlc != rhs.dlc || canfd != rhs.canfd) {
+            return false;
+        }
         const uint8_t data_len = dlcToDataLength(dlc);
         const uint8_t cmp_len = data_len < MaxDataLen ? data_len : MaxDataLen;
-        return (id == rhs.id) && (dlc == rhs.dlc) && (canfd == rhs.canfd) && (memcmp(data, rhs.data, cmp_len) == 0);
+        return memcmp(data, rhs.data, cmp_len) == 0;
     }
 
     // signed version of id, for use by scriping where uint32_t is expensive
