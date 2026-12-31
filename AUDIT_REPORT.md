@@ -19,13 +19,13 @@
 ### Exact Missing Dependencies (not installed per policy)
 
 1. **Required to unblock `./waf --targets tests/<name>`**:
-   - `empy==3.3.4` (`python3 -m pip install empy==3.3.4`) — imported unconditionally by `Tools/AP_Periph/wscript:9` and required by `modules/DroneCAN/dronecan_dsdlc/dronecan_dsdlc.py:12` to generate `dronecan_msgs.h`.
+   - `empy==3.3.4` (`python3 -m pip install empy==3.3.4`) — imported unconditionally by `Tools/AP_Periph/wscript:9` and required by `modules/DroneCAN/dronecan_dsdlc/dronecan_dsdlc.py:12` to generate `dronecan_msgs.h`. (`pexpect`, checked at `Tools/AP_Periph/wscript:15`, is already installed.)
 2. **Optional (CI formatting/linting & full SITL/autotest)**:
    - `astyle` (C++ style check per `Tools/CodeStyle/astylerc`)
    - `flake8` (Python linting for `AP_FLAKE8_CLEAN` files)
-   - `lxml`, `pyserial`, `intelhex`, `dronecan`, `pymavlink` (for SITL autotest scripts / hardware builds)
+   - `future`, `lxml` (silences `pymavlink` XML-validation warning), `pyserial`, `intelhex`, `dronecan`, `pymavlink` (for SITL autotest scripts / hardware builds)
 
-> **Verification Policy Note**: Because `./waf --targets tests/<name>` cannot run without `empy==3.3.4`, **none** of the commits on this branch are marked Waf-verified. All 3 implemented commits were compiled and executed standalone with `g++ -std=gnu++11 -O2 -Wall -Wextra -Werror` against `modules/gtest`, and must still be re-verified with `./waf --targets tests/<name>` once `empy==3.3.4` is installed.
+> **Verification Policy Note**: Because `./waf --targets tests/<name>` cannot run without `empy==3.3.4`, **none** of the commits on this branch are marked Waf-verified. All implemented C++ commits were compiled and executed standalone with the exact Waf SITL `CXXFLAGS` (`-std=gnu++11 -O3 -Wall -Wextra -Werror=...` + `-include build/sitl/ap_config.h` + `-ftrivial-auto-var-init=pattern`) against `modules/gtest` (and `test_canframe.cpp` additionally under `HAL_BOARD_LINUX` with `HAL_CANFD_SUPPORTED=0`), and must still be re-verified with `./waf --targets tests/<name>` once `empy==3.3.4` is installed.
 
 ---
 
@@ -114,13 +114,23 @@
   - `libraries/AP_DroneCAN/AP_DroneCAN_DNA_Server.cpp:424-426` (`handleNodeStatus`)
 - **Root-Cause Hypothesis**:
   1. **OOB string read**: Line 494 executes `memcpy(fault_node_name, rsp.name.data, sizeof(fault_node_name));` (copying all 15 bytes without reserving a NUL terminator). DroneCAN node names (`uint8[<=80]`, e.g., `"org.ardupilot.ap_periph"`) are routinely ≥ 15 bytes and not NUL-terminated at index 14. Line 575 then passes `fault_node_name` to `snprintf(..., "Duplicate Node %s../%d!", fault_node_name, fault_node_id)`, reading past `fault_node_name[15]` into `rcvd_unique_id[16]`.
-  2. **Prearm bypass on duplicate node**: When a duplicate node responds on an already-verified `source_node_id`, `handleNodeInfo()` sets `server_state = DUPLICATE_NODES` while both `node_healthy` and `node_verified` already have that node's bit set. On the very next healthy `NodeStatus` heartbeat, `handleNodeStatus()` line 424 evaluates `if (node_healthy == node_verified) { server_state = HEALTHY; }`, silently wiping out `DUPLICATE_NODES` so `prearm_check()` returns `true`!
+  2. **Prearm bypass on duplicate node**: When a duplicate node responds on an already-verified `source_node_id`, `handleNodeInfo()` sets `server_state = DUPLICATE_NODES` while both `node_healthy` and `node_verified` already have that node's bit set. On the very next healthy `NodeStatus` heartbeat, `handleNodeStatus()` line 424 evaluates `if (node_healthy == node_verified) { server_state = HEALTHY; }`, silently wiping out `DUPLICATE_NODES` so `prearm_check()` returns `true`! Furthermore, line 419 unconditionally sets `server_state = NODE_STATUS_UNHEALTHY` on any unhealthy `NodeStatus`, which can also overwrite `DUPLICATE_NODES` and then transition to `HEALTHY` once that node recovers.
 - **Missing GoogleTest Coverage**: `libraries/AP_DroneCAN/tests/test_dna_server.cpp` only tests shared-prefix `handle_allocation()`. It has zero tests for `handleNodeStatus()`, `handleNodeInfo()`, `prearm_check()`, `DUPLICATE_NODES`, or `NODE_STATUS_UNHEALTHY`. (Note: `handleNodeInfo()` / `update_node_status()` call `AP::logger()` directly without checking `AP_Logger::get_singleton() != nullptr`, which also needs guarding or a logger fixture for isolated unit tests.)
 - **Ready-to-Compile Patch Draft**:
 ```diff
 --- a/libraries/AP_DroneCAN/AP_DroneCAN_DNA_Server.cpp
 +++ b/libraries/AP_DroneCAN/AP_DroneCAN_DNA_Server.cpp
-@@ -421,7 +421,7 @@ void AP_DroneCAN_DNA_Server::handleNodeStatus(const CanardRxTransfer& transfer,
+@@ -415,13 +415,15 @@ void AP_DroneCAN_DNA_Server::handleNodeStatus(const CanardRxTransfer& transfer,
+     if ((msg.health != UAVCAN_PROTOCOL_NODESTATUS_HEALTH_OK ||
+         msg.mode != UAVCAN_PROTOCOL_NODESTATUS_MODE_OPERATIONAL) &&
+         !_ap_dronecan.option_is_set(AP_DroneCAN::Options::DNA_IGNORE_UNHEALTHY_NODE)) {
+         //if node is not healthy or operational, clear resp health mask, and set fault_node_id
+-        fault_node_id = transfer.source_node_id;
+-        server_state = NODE_STATUS_UNHEALTHY;
++        if (server_state != DUPLICATE_NODES) {
++            fault_node_id = transfer.source_node_id;
++            server_state = NODE_STATUS_UNHEALTHY;
++        }
          node_healthy.clear(transfer.source_node_id);
      } else {
          node_healthy.set(transfer.source_node_id);
@@ -129,7 +139,7 @@
              server_state = HEALTHY;
          }
      }
-@@ -491,7 +491,9 @@ void AP_DroneCAN_DNA_Server::handleNodeInfo(const CanardRxTransfer& transfer, co
+@@ -491,7 +493,9 @@ void AP_DroneCAN_DNA_Server::handleNodeInfo(const CanardRxTransfer& transfer, co
              for another device */
              server_state = DUPLICATE_NODES;
              fault_node_id = transfer.source_node_id;
@@ -180,6 +190,25 @@
          return false;
      }
      return push_Frame(f);
+@@ -280,7 +284,8 @@ int16_t SLCAN::CANIface::reportFrame(const AP_HAL::CANFrame& frame, uint64_t tim
+     /*
+     * Data
+     */
+-    for (unsigned i = 0; i < AP_HAL::CANFrame::dlcToDataLength(frame.dlc); i++) {
++    const unsigned dlen = MIN(AP_HAL::CANFrame::dlcToDataLength(frame.dlc), AP_HAL::CANFrame::MaxDataLen);
++    for (unsigned i = 0; i < dlen; i++) {
+         const uint8_t byte = frame.data[i];
+         *p++ = nibble2hex(byte >> 4);
+         *p++ = nibble2hex(byte);
+@@ -335,11 +340,6 @@ const char* SLCAN::CANIface::processCommand(char* cmd)
+         // See long commands below
+         return handle_FrameRTRStd(cmd) ? "z\r" : "\a";
+     }
+-#if HAL_CANFD_SUPPORTED 
+-    else if (cmd[0] == 'D') {
+-        return handle_FDFrameDataExt(cmd) ? "Z\r" : "\a";
+-    }
+-#endif
 ```
 
 ---
@@ -192,7 +221,7 @@
   1. `CANFrame::operator==` executed `memcmp(data, rhs.data, dlc) == 0`, passing the raw DLC code (0..15) instead of `dlcToDataLength(dlc)` (0..64) and omitting `canfd == rhs.canfd`. For CAN-FD frames (`dlc` 9..15), payload bytes from index `dlc` to `data_len - 1` (e.g., bytes 15..63 for DLC 15) were never compared; on non-CANFD builds (`MaxDataLen == 8`), `dlc > 8` caused an out-of-bounds read.
   2. Relatedly, in `AP_Canard_iface.cpp:358-359`, `rx_frame.data_len = AP_HAL::CANFrame::dlcToDataLength(rxmsg.dlc); memcpy(rx_frame.data, rxmsg.data, rx_frame.data_len);` lacks a `rx_frame.data_len > sizeof(rx_frame.data)` guard on non-CANFD builds.
 - **Missing GoogleTest Coverage**: `libraries/AP_HAL/tests/` previously had zero tests for `CANFrame` or `CANIface`.
-- **Status**: **Implemented on `audit/dronecan-gtest`** (`AP_HAL: fix CANFrame equality for CAN-FD and add CANFrame unit tests`, commit `58d124a969`; standalone `g++` verified, Waf unverified due to missing `empy`).
+- **Status**: **Implemented on `audit/dronecan-gtest`** (`AP_HAL: fix CANFrame equality for CAN-FD and add CANFrame unit tests`, commits `58d124a969` and `62d4e4f57f`; standalone `g++` verified with exact Waf SITL & Linux non-CANFD flags, Waf unverified due to missing `empy`).
 
 ---
 
@@ -204,7 +233,7 @@
   1. `common_list_uint16(..., uint16_t n2)` looped with `for (uint8_t i=0; i<n2; i++)`. Because `uint8_t` wraps from 255 to 0, any `n2 >= 256` causes an **infinite loop** (watchdog reset on flight controllers).
   2. `insertion_sort_uint16(uint16_t *data, uint16_t n)` declared `int16_t j = i - 1;` for `uint16_t i`, which wraps negative at `i == 32769`, writing `data[-32767]` out of bounds.
 - **Missing GoogleTest Coverage**: `libraries/AP_Common/tests/test_sorting.cpp` did not test `common_list_uint16()` at all, nor `n = 0` / `n = 1` / `n >= 256` boundary inputs.
-- **Status**: **Implemented on `audit/dronecan-gtest`** (`AP_Common: fix common_list_uint16 overflow and expand sorting tests`, commit `ceb8f1b4ef`; standalone `g++` verified, Waf unverified due to missing `empy`).
+- **Status**: **Implemented on `audit/dronecan-gtest`** (`AP_Common: fix common_list_uint16 overflow and expand sorting tests`, commits `ceb8f1b4ef` and `a258a41fa7`; standalone `g++` verified with exact Waf flags, Waf unverified due to missing `empy`).
 
 ---
 
@@ -262,6 +291,22 @@
 -    for (int8_t i = 16; i >= 0; i--) {
 +    for (int8_t i = MIN(16, DRONECAN_SRV_NUMBER - 1); i >= 0; i--) {
          if (_SRV_conf[i].servo_pending && ((1U<<i) & _SRV_armed_mask) != 0) {
+@@ -969,7 +970,7 @@ void AP_DroneCAN::notify_state_send()
+ {
+     uint32_t now = AP_HAL::millis();
+ 
+-    if (_notify_state_hz == 0 || (now - _last_notify_state_ms) < uint32_t(1000 / _notify_state_hz)) {
++    if (_notify_state_hz <= 0 || (now - _last_notify_state_ms) < uint32_t(1000 / _notify_state_hz)) {
+         return;
+     }
+@@ -1273,7 +1274,7 @@ void AP_DroneCAN::relay_hardpoint_send()
+ {
+     const uint32_t now = AP_HAL::millis();
+-    if ((_relay.rate_hz == 0) || ((now - _relay.last_send_ms) < uint32_t(1000 / _relay.rate_hz))) {
++    if ((_relay.rate_hz <= 0) || ((now - _relay.last_send_ms) < uint32_t(1000 / _relay.rate_hz))) {
+         // Rate limit per user config
+         return;
+     }
 ```
 
 ---
@@ -271,7 +316,7 @@
 - **Subsystem**: `AP_DroneCAN`
 - **Location**:
   - `libraries/AP_DroneCAN/AP_DroneCAN.cpp:1886, 1899, 1913` (`handle_param_get_set_response`)
-  - `libraries/AP_DroneCAN/AP_DroneCAN.cpp:1940-1963` (`save_parameters_on_node`)
+  - `libraries/AP_DroneCAN/AP_DroneCAN.cpp:1940-1953, 1956-1964` (`save_parameters_on_node` / `handle_param_save_response`)
   - `libraries/AP_DroneCAN/AP_DroneCAN.cpp:1685, 1693` (`handle_debug`)
   - `libraries/AP_DroneCAN/AP_DroneCAN.cpp:1587-1592` (`is_esc_data_index_valid`)
 - **Root-Cause Hypothesis**:
@@ -287,7 +332,7 @@
 - **Subsystem**: `AP_DroneCAN` & `AP_Math`
 - **Location**:
   - `libraries/AP_DroneCAN/AP_DroneCAN_serial.cpp:111, 207-225, 234-241`
-  - `libraries/AP_Math/crc.cpp:87-96, 544-552` & `libraries/AP_Math/tests/test_crc8.cpp`
+  - `libraries/AP_Math/crc.cpp:84-94, 506-515` (`crc_crc8`, `hash_fnv_1a`) & `libraries/AP_Math/tests/test_crc8.cpp`
 - **Root-Cause Hypothesis**:
   1. `AP_DroneCAN_Serial::Port::receive_time_constraint_us()` (line 239) computes `last_receive_us -= transport_time_us;` on `uint64_t` without clamping; before the first packet arrives (`last_recv_us == 0`) or when `last_recv_us < transport_time_us`, this underflows to `~UINT64_MAX`.
   2. `AP_DroneCAN_Serial::Port::init_buffers()` (lines 207–225) updates `last_size_rx` and `last_size_tx` even when `NEW_NOTHROW ByteBuffer(...)` returns `nullptr`, so subsequent retries hit the early-exit equality check at line 209 and falsely return `true` with null buffers.
@@ -311,12 +356,12 @@
 
 ## 4. Commits Implemented on `audit/dronecan-gtest`
 
-1. **`ceb8f1b4ef` — `AP_Common: fix common_list_uint16 overflow and expand sorting tests`**
-   - Fixes `uint8_t` loop overflow in `common_list_uint16()` (`n2 >= 256` infinite loop) and `int16_t` overflow in `insertion_sort_uint16()`, and adds regression & edge-case tests in `libraries/AP_Common/tests/test_sorting.cpp`.
-   - *Standalone `g++` gtest*: 6/6 passed (`-Wall -Wextra -Werror`). *Waf*: **not verified** (missing `empy==3.3.4`).
-2. **`58d124a969` — `AP_HAL: fix CANFrame equality for CAN-FD and add CANFrame unit tests`**
-   - Fixes `CANFrame::operator==` to compare `canfd` and `MIN(dlcToDataLength(dlc), MaxDataLen)` bytes, and adds `libraries/AP_HAL/tests/test_canframe.cpp`.
-   - *Standalone `g++` gtest*: 5/5 passed (`-Wall -Wextra -Werror`). *Waf*: **not verified** (missing `empy==3.3.4`).
-3. **`2b8b388bb8` — `AP_Math: add unit tests for CRC and FNV-1a helpers`**
+1. **`ceb8f1b4ef` + `a258a41fa7` (`AP_Common`)**
+   - Fixes `uint8_t` loop overflow in `common_list_uint16()` (`n2 >= 256` infinite loop) and `int16_t` overflow in `insertion_sort_uint16()` (`n > 32768`), and adds regression (`n2 = 300`, `n = 32770`) & edge-case tests in `libraries/AP_Common/tests/test_sorting.cpp`.
+   - *Standalone `g++` gtest (exact Waf SITL `CXXFLAGS` + `-ftrivial-auto-var-init=pattern`)*: 6/6 passed. *Waf*: **not verified** (missing `empy==3.3.4`).
+2. **`58d124a969` + `62d4e4f57f` (`AP_HAL`)**
+   - Fixes `CANFrame::operator==` to short-circuit on `id`/`dlc`/`canfd` and compare `MIN(dlcToDataLength(dlc), MaxDataLen)` bytes, and adds `libraries/AP_HAL/tests/test_canframe.cpp` (with `static MockCANIface` to avoid uninitialized stack `HALSITL::Semaphore` UB, oversized-DLC clamping tests, and multi-callback forwarding tests).
+   - *Standalone `g++` gtest (exact Waf SITL `HAL_CANFD_SUPPORTED=8` + Linux `HAL_CANFD_SUPPORTED=0` + `--gtest_repeat=3`)*: 5/5 passed. *Waf*: **not verified** (missing `empy==3.3.4`).
+3. **`2b8b388bb8` (`AP_Math`)**
    - Adds `libraries/AP_Math/tests/test_crc.cpp` covering `crc_crc8`, `hash_fnv_1a` (DroneCAN DNA server primitives), CRC-8 variants, CRC-16 variants, Fletcher-16, CRC-24Q, CRC-32/`crc32_small`, checksums, and `parity()`.
-   - *Standalone `g++` gtest*: 6/6 passed (`-Wall -Wextra -Werror`). *Waf*: **not verified** (missing `empy==3.3.4`).
+   - *Standalone `g++` gtest (exact Waf SITL `CXXFLAGS` + `-ftrivial-auto-var-init=pattern`)*: 6/6 passed. *Waf*: **not verified** (missing `empy==3.3.4`).
