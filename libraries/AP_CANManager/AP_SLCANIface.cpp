@@ -102,7 +102,12 @@ bool SLCAN::CANIface::handle_FrameDataExt(const char* cmd, bool canfd)
     if (!hex_char_to_nibble(cmd[9], f.dlc)) {
         return false;
     }
-    if (f.dlc > (canfd?15:8)) {
+#if !HAL_CANFD_SUPPORTED
+    if (canfd) {
+        return false;
+    }
+#endif
+    if (f.dlc > (canfd ? AP_HAL::CANFrame::dataLengthToDlc(AP_HAL::CANFrame::MaxDataLen) : AP_HAL::CANFrame::NonFDCANMaxDataLen)) {
         // invalid dlc in frame
         return false;
     }
@@ -111,33 +116,6 @@ bool SLCAN::CANIface::handle_FrameDataExt(const char* cmd, bool canfd)
         return false;
     }
     return push_Frame(f);
-}
-
-/**
- * General frame format:
- *  <type> <id> <dlc> <data>
- * The emitting functions below are highly optimized for speed.
- */
-bool SLCAN::CANIface::handle_FDFrameDataExt(const char* cmd)
-{
-#if HAL_CANFD_SUPPORTED
-    return false;
-#else
-    AP_HAL::CANFrame f {};
-    f.canfd = true;
-    uint32_t id;
-    if (!hex_chars_to_uint32(&cmd[1], 8, id)) {
-        return false;
-    }
-    f.id = f.FlagEFF | id;
-    if (!hex_char_to_nibble(cmd[9], f.dlc) || f.dlc > AP_HAL::CANFrame::dataLengthToDlc(AP_HAL::CANFrame::MaxDataLen)) {
-        return false;
-    }
-    if (!hex_charpairs_to_uint8s(&cmd[10], AP_HAL::CANFrame::dlcToDataLength(f.dlc), f.data)) {
-        return false;
-    }
-    return push_Frame(f);
-#endif //#if HAL_CANFD_SUPPORTED
 }
 
 bool SLCAN::CANIface::handle_FrameDataStd(const char* cmd)
@@ -188,7 +166,7 @@ bool SLCAN::CANIface::handle_FrameRTRStd(const char* cmd)
         return false;
     }
     f.dlc = cmd[4] - '0';
-    if (f.dlc <= AP_HAL::CANFrame::NonFDCANMaxDataLen) {
+    if (f.dlc > AP_HAL::CANFrame::NonFDCANMaxDataLen) {
         return false;
     }
     return push_Frame(f);
@@ -280,7 +258,8 @@ int16_t SLCAN::CANIface::reportFrame(const AP_HAL::CANFrame& frame, uint64_t tim
     /*
     * Data
     */
-    for (unsigned i = 0; i < AP_HAL::CANFrame::dlcToDataLength(frame.dlc); i++) {
+    const unsigned dlen = MIN(AP_HAL::CANFrame::dlcToDataLength(frame.dlc), AP_HAL::CANFrame::MaxDataLen);
+    for (unsigned i = 0; i < dlen; i++) {
         const uint8_t byte = frame.data[i];
         *p++ = nibble2hex(byte >> 4);
         *p++ = nibble2hex(byte);
@@ -335,11 +314,6 @@ const char* SLCAN::CANIface::processCommand(char* cmd)
         // See long commands below
         return handle_FrameRTRStd(cmd) ? "z\r" : "\a";
     }
-#if HAL_CANFD_SUPPORTED 
-    else if (cmd[0] == 'D') {
-        return handle_FDFrameDataExt(cmd) ? "Z\r" : "\a";
-    }
-#endif
 
     uint8_t resp_bytes[40];
     uint16_t resp_len;
