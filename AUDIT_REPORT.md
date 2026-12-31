@@ -369,3 +369,65 @@
    - *Verification*: `./waf --targets tests/test_crc` built cleanly; `./build/sitl/tests/test_crc` passed `6/6` (`0 ms`).
 4. **Baseline `AP_DroneCAN` test (`tests/test_dna_server`) — Waf-verified**
    - `./waf --targets tests/test_dna_server` built cleanly; `./build/sitl/tests/test_dna_server` passed `2/2` (`0 ms`).
+
+---
+
+## 5. Wave 2 Fact-Check (Ranks #1, #2, #3, #4, #7)
+
+Each of the five unverified high-severity hypotheses was independently re-verified against all callers, compile-time macros, heap-vs-stack allocation sites, and `git log` history on `master` (`460f76262d`).
+
+### Verdict Summary
+
+| Rank | Target | Verdict | Isolated PR Branch Ready? |
+|---|---|---|---|
+| **#1** | `CanardInterface::add_interface()` | **Confirmed** (with reachability nuance) | Yes — `fix/canard-add-interface-oob` |
+| **#2** | `AP_DroneCAN::gnss_send_yaw()` | **Confirmed** (100% deterministic bus flood; race-only uninit read) | Follow-up candidate (private helper; requires `AP_GPS` fixture) |
+| **#3** | `AP_DroneCAN_DNA_Server` (`handleNodeInfo` / `handleNodeStatus`) | **Confirmed** (both OOB string read and `DUPLICATE_NODES` clearing) | Yes — `fix/dronecan-dna-server-faults` |
+| **#4** | `SLCAN::CANIface` (`handle_FrameDataExt`, `handle_FrameRTRStd`, `reportFrame`, `handle_FDFrameDataExt`) | **Confirmed** (with `AP_CAN_SLCAN_ENABLED` and `send()` guard nuances) | Yes — `fix/slcan-frame-bounds` |
+| **#7** | `AP_DroneCAN::handle_traffic_report()` | **Confirmed** (stack-allocated POD, not zeroed by `new`/`malloc`) | Follow-up candidate (private callback; requires `AP_ADSB` fixture) |
+
+### Detailed Evidence & Nuances
+
+1. **Rank #1 — `CanardInterface::add_interface()` (`libraries/AP_DroneCAN/AP_Canard_iface.cpp:418-437`) — CONFIRMED**
+   - **Callers & allocation**: `AP_CANManager::init()` (`AP_CANManager.cpp:180, 223`), `AP_CANManager::register_driver()` (`AP_CANManager.cpp:306`), `AP_DroneCAN::add_interface()` (`AP_DroneCAN.cpp:307`), and `DroneCAN_sniffer.cpp:141`. `CanardInterface` is embedded inside heap-allocated `AP_DroneCAN` (`NEW_NOTHROW`), so `ifaces[]` and `num_ifaces` start zeroed.
+   - **Reachability nuance**: Normal single-pass `AP_CANManager::init()` loops `i < HAL_NUM_CAN_IFACES`, so stock boot does not hit `num_ifaces == HAL_NUM_CAN_IFACES`; however, the explicit bounds check `num_ifaces > HAL_NUM_CAN_IFACES` is objectively off by one on a public API (`ifaces[HAL_NUM_CAN_IFACES]` OOB read/write), and `ifaces[num_ifaces] = can_iface` before `set_event_handle()` **is** reachable during multi-interface boot whenever an interface's `set_event_handle()` fails, permanently poisoning that slot.
+   - **Git history**: `ad59f6db01`, `036ae93cbb`, `bd0bf4c92e` confirm `>` and the dead `if (ifaces[num_ifaces] == nullptr)` check were accidental leftovers from the libuavcan-to-libcanard migration, not intentional behavior.
+
+2. **Rank #2 — `AP_DroneCAN::gnss_send_yaw()` (`libraries/AP_DroneCAN/AP_DroneCAN.cpp:1202-1225`) — CONFIRMED**
+   - **Callers & macros**: Called every `AP_DroneCAN::loop()` iteration (`AP_DroneCAN.cpp:537`) under `#if AP_DRONECAN_SEND_GPS && AP_GPS_DRONECAN_ENABLED` (both enabled on default SITL and boards with `HAL_PROGRAM_SIZE_LIMIT_KB > 1024`) when `Options::SEND_GNSS` is set.
+   - **Root-cause verification**: `AP_GPS::gps_yaw_deg()` (`libraries/AP_GPS/AP_GPS.cpp:2029-2055`) returns `true` whenever `have_gps_yaw()` is true, so `!gps.gps_yaw_deg(...) && yaw_time_ms != _gnss.last_lib_yaw_time_ms` short-circuits to `false` on every call—broadcasting duplicate `ardupilot.gnss.Heading` frames at full CAN loop rate (~1 kHz) instead of GPS yaw update rate. The uninitialized `yaw_deg`/`yaw_acc_deg` sub-case is **race-only** (requires GPS yaw validity to drop in the main thread between line 1206 and line 1212 while `AP_DroneCAN::loop()` runs in its worker thread, and uninitialized stack `yaw_time_ms` matching `_gnss.last_lib_yaw_time_ms`), whereas the bus flood is 100% deterministic.
+   - **Git history**: Introduced in `e346eb814c` (`AP_UAVCAN: add GPS-out`) directly below `gnss_send_fix()` (which correctly checks `if (_gnss.last_gps_lib_fix_ms == gps_lib_time_ms) return;`); clearly an unintended De Morgan inversion (`&&`/`!=` instead of `||`/`==`).
+
+3. **Rank #3 — `AP_DroneCAN_DNA_Server` (`libraries/AP_DroneCAN/AP_DroneCAN_DNA_Server.cpp:415-426, 494, 575`) — CONFIRMED**
+   - **Macro & struct verification**: Generated `uavcan_protocol_GetNodeInfoResponse` (`uavcan.protocol.GetNodeInfo_res.h:25`) defines `struct { uint8_t len; uint8_t data[80]; } name;` with no NUL-termination guarantee. `fault_node_name` is `char fault_node_name[15]` directly followed by `uint8_t rcvd_unique_id[16]` (`AP_DroneCAN_DNA_Server.h:120-124`).
+   - **Git history**: `6803408453` originally bounded the copy to `sizeof(name) - 1`; the libcanard migration (`7067e9d917`) replaced it with `memcpy(fault_node_name, rsp.name.data, sizeof(fault_node_name))`, dropping NUL termination and ignoring `rsp.name.len`. Likewise, `48f1e18161` added `NODE_STATUS_UNHEALTHY` clearing (`if (node_healthy == node_verified) server_state = HEALTHY;`) without guarding against overwriting `DUPLICATE_NODES`.
+   - **Verified live**: Our new regression test in `test_dna_server.cpp` confirms both truncation/NUL-termination with non-NUL `rcvd_unique_id` adjacent bytes and persistence of `DUPLICATE_NODES` across healthy and unhealthy-to-healthy `NodeStatus` heartbeats.
+
+4. **Rank #4 — `SLCAN::CANIface` (`libraries/AP_CANManager/AP_SLCANIface.cpp`) — CONFIRMED**
+   - **Macro nuance**: `AP_HAL_Boards.h:274-280` defaults `AP_CAN_SLCAN_ENABLED` to `1` on `HAL_BOARD_CHIBIOS` with CAN and `0` on default SITL (so unit tests on SITL require `AP_CAN_SLCAN_ENABLED=1` for the test target when `--enable-SLCAN` is not configured).
+   - **Caller & history verification**:
+     - `handle_FrameRTRStd()` (`AP_SLCANIface.cpp:191`): inverted `f.dlc <= NonFDCANMaxDataLen` existed since initial commit `979b0b82d0`, rejecting 100% of valid standard RTR frames (`r0000`..`r7FF8`).
+     - `handle_FrameDataExt()` (`AP_SLCANIface.cpp:105`): commit `cf5d94b81f` routed `'D'` through `handle_FrameDataExt(cmd, cmd[0]=='D')` unconditionally, bypassing `#if HAL_CANFD_SUPPORTED` and enabling a 56-byte stack overflow into `f.data[8]` on `!HAL_CANFD_SUPPORTED` boards (e.g., STM32F4/F7), while leaving `handle_FDFrameDataExt()` (already inverted in `cb1bc4e613`) as unreachable dead code.
+     - `reportFrame()` (`AP_SLCANIface.cpp:283`): **nuance** — caller `send()` (`AP_SLCANIface.cpp:599-603`) does guard `frame.dlc > 8` when `!HAL_CANFD_SUPPORTED`, whereas caller `receive()` passthrough (`AP_SLCANIface.cpp:621`) calls `reportFrame(out_frame, ...)` without checking `out_frame.dlc`, so clamping `dlen` to `MaxDataLen` inside `reportFrame()` closes a real defensive gap.
+
+5. **Rank #7 — `AP_DroneCAN::handle_traffic_report()` (`libraries/AP_DroneCAN/AP_DroneCAN.cpp:1331-1384`) — CONFIRMED**
+   - **Allocation site verification**: `AP_ADSB::adsb_vehicle_t vehicle;` (`AP_DroneCAN.cpp:1331`) is **stack-allocated** (automatic storage), NOT allocated via ArduPilot's zeroing `new`/`malloc`. Both `adsb_vehicle_t` (`AP_ADSB.h:75-78`) and `mavlink_adsb_vehicle_t` (`mavlink_msg_adsb_vehicle.h:9-23`) are plain POD structs with no default constructors.
+   - **Usage verification**: `pkt.flags` is only ever modified with `|=` (lines 1349–1378) and `pkt.altitude_type` is never written when `msg.alt_type` is `ALT_TYPE_ALT_UNKNOWN`. `AP_ADSB::handle_adsb_vehicle()` (`AP_ADSB.cpp:545, 597`) branches directly on `vehicle.info.flags` for position validity and avoidance sample pushing. Sibling drivers (`AP_ADSB_Sagetech.cpp:199`, `AP_ADSB.cpp:824`) explicitly use `AP_ADSB::adsb_vehicle_t vehicle {};`.
+   - **Git history**: Uninitialized since initial commit `16bc7f800e` (`AP_UAVCAN: support ADSB over UAVCAN`); definitely unintended.
+
+### PR-Ready Branches Pushed to `origin` (Base: `master` @ `460f76262d`)
+
+All three branches contain **zero** `AUDIT_REPORT.md` changes, exactly **2 commits** (1 minimal subsystem fix + 1 unit-test commit), pass `Tools/scripts/check_branch_conventions.py --base origin/master` with **0 errors**, and are Waf-built & verified using `~/venvs/ardupilot/bin/python3`:
+
+1. **`fix/canard-add-interface-oob`** (`AP_DroneCAN` — Rank #1)
+   - Fix commit: `efe2997d60` (`AP_DroneCAN: fix bounds check and failure cleanup in add_interface`)
+   - Test commit: `8981160005` (`AP_DroneCAN: add unit tests for CanardInterface::add_interface`)
+   - Verification: `./waf --targets tests/test_canard_iface` + `./build/sitl/tests/test_canard_iface --gtest_repeat=3` → **3/3 PASSED × 3**; `check_branch_conventions.py` → **All checks passed**.
+2. **`fix/dronecan-dna-server-faults`** (`AP_DroneCAN` — Rank #3)
+   - Fix commit: `4a653277ef` (`AP_DroneCAN: fix DNA server fault name termination and duplicate clearing`)
+   - Test commit: `c16db86cb3` (`AP_DroneCAN: add DNA server duplicate node and status tests`)
+   - Verification: `./waf --targets tests/test_dna_server` + `./build/sitl/tests/test_dna_server --gtest_repeat=3` → **4/4 PASSED × 3**; `check_branch_conventions.py` → **All checks passed**.
+3. **`fix/slcan-frame-bounds`** (`AP_CANManager` — Rank #4)
+   - Fix commit: `46e662da40` (`AP_CANManager: fix SLCAN standard RTR parsing and non-CANFD frame bounds`)
+   - Test commit: `f92bd57e93` (`AP_CANManager: add SLCAN frame parsing and reporting unit tests`)
+   - Verification: `./waf --targets tests/test_slcan` + `./build/sitl/tests/test_slcan --gtest_repeat=3` → **4/4 PASSED × 3**; standalone non-CANFD (`HAL_CANFD_SUPPORTED=0`) compile check → **PASS**; `check_branch_conventions.py` → **All checks passed**.
