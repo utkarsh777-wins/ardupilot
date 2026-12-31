@@ -224,6 +224,18 @@ TEST(Sorting, edge_cases)
     EXPECT_EQ(common_list_uint16(single, 1, single, 1), 1U);
     EXPECT_EQ(remove_list_uint16(single, 1, other, 1), 1U);
     EXPECT_EQ(remove_list_uint16(single, 1, single, 1), 0U);
+
+    // regression test for int16_t inner-index overflow in insertion_sort_uint16() when n > 32768
+    static uint16_t large_arr[32770];
+    for (uint16_t i=0; i<32770; i++) {
+        large_arr[i] = i;
+    }
+    large_arr[32768] = 32769;
+    large_arr[32769] = 32768;
+    insertion_sort_uint16(large_arr, 32770);
+    for (uint16_t i=0; i<32770; i++) {
+        EXPECT_EQ(large_arr[i], i);
+    }
 }
 
 AP_GTEST_MAIN()
