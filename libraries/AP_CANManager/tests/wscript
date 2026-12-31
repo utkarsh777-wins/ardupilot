@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+# AP_FLAKE8_CLEAN
+
+
+def build(bld):
+    if not bld.env.HAS_GTEST:
+        return
+
+    features = ['test'] if bld.cmd == 'check' else []
+    extra_sources = []
+    extra_defines = []
+    if not bld.env.OPTIONS.get('enable_SLCAN', False):
+        extra_sources.append('../AP_SLCANIface.cpp')
+        extra_defines.append('AP_CAN_SLCAN_ENABLED=1')
+
+    bld.ap_program(
+        features=features,
+        includes=[bld.srcnode.abspath() + '/tests/'],
+        source=['test_slcan.cpp'] + extra_sources,
+        use=['ap', 'GTEST'],
+        program_name='test_slcan',
+        program_groups='tests',
+        use_legacy_defines=False,
+        vehicle_binary=False,
+        cxxflags=['-Wno-undef'],
+        defines=extra_defines,
+    )
