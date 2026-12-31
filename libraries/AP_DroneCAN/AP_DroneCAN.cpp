@@ -1328,14 +1328,13 @@ void AP_DroneCAN::handle_traffic_report(const CanardRxTransfer& transfer, const 
         return;
     }
 
-    AP_ADSB::adsb_vehicle_t vehicle;
+    AP_ADSB::adsb_vehicle_t vehicle {};
     mavlink_adsb_vehicle_t &pkt = vehicle.info;
 
     pkt.ICAO_address = msg.icao_address;
     pkt.tslc = msg.tslc;
     pkt.lat = msg.latitude_deg_1e7;
     pkt.lon = msg.longitude_deg_1e7;
-    pkt.altitude = msg.alt_m * 1000;
     pkt.heading = degrees(msg.heading) * 100;
     pkt.hor_velocity = norm(msg.velocity[0], msg.velocity[1]) * 100;
     pkt.ver_velocity = -msg.velocity[2] * 100;
@@ -1345,12 +1344,21 @@ void AP_DroneCAN::handle_traffic_report(const CanardRxTransfer& transfer, const 
     }
     pkt.emitter_type = msg.traffic_type;
 
-    if (msg.alt_type == ARDUPILOT_EQUIPMENT_TRAFFICMONITOR_TRAFFICREPORT_ALT_TYPE_PRESSURE_AMSL) {
+    switch (msg.alt_type) {
+    case ARDUPILOT_EQUIPMENT_TRAFFICMONITOR_TRAFFICREPORT_ALT_TYPE_PRESSURE_AMSL:
         pkt.flags |= ADSB_FLAGS_VALID_ALTITUDE;
         pkt.altitude_type = ADSB_ALTITUDE_TYPE_PRESSURE_QNH;
-    } else if (msg.alt_type == ARDUPILOT_EQUIPMENT_TRAFFICMONITOR_TRAFFICREPORT_ALT_TYPE_WGS84) {
+        pkt.altitude = msg.alt_m * 1000;
+        break;
+    case ARDUPILOT_EQUIPMENT_TRAFFICMONITOR_TRAFFICREPORT_ALT_TYPE_WGS84:
         pkt.flags |= ADSB_FLAGS_VALID_ALTITUDE;
         pkt.altitude_type = ADSB_ALTITUDE_TYPE_GEOMETRIC;
+        pkt.altitude = msg.alt_m * 1000;
+        break;
+    case ARDUPILOT_EQUIPMENT_TRAFFICMONITOR_TRAFFICREPORT_ALT_TYPE_ALT_UNKNOWN:
+    default:
+        pkt.altitude_type = ADSB_ALTITUDE_TYPE_PRESSURE_QNH;
+        break;
     }
 
     if (msg.lat_lon_valid) {
